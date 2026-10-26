@@ -691,3 +691,10 @@ def test_python_and_rust_reports_are_created_again(tmp_path, monkeypatch, capsys
 def test_a_successful_custom_coverage_command_is_quiet(tmp_path, capsys):
     assert run_coverage(tmp_path, [], "true") == 0
     assert "exited" not in capsys.readouterr().err
+
+
+def test_python_executable_finds_a_windows_venv(tmp_path):
+    binary = tmp_path / ".venv" / "Scripts" / "python.exe"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("", encoding="utf-8")
+    assert _python_executable(tmp_path) == str(binary)
