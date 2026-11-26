@@ -16,7 +16,9 @@ CRAP = CC² × (1 − coverage)³ + CC
 ./crapper
 ```
 
-The first run creates `.venv` and installs the tool. From a project root it walks the tree, skips `test`, `spec`, `vendor`, `node_modules`, and `target`, and writes two results:
+On Windows, install crapper into a virtual environment using the PowerShell commands under Development. From the project you want to analyze, run the installed `crapper.exe` or use that virtual environment's `python.exe -m crapper`.
+
+The shell launcher creates `.venv` and installs the tool on the first run. From a project root crapper walks the tree, skips `test`, `spec`, `vendor`, `node_modules`, and `target`, and writes two results:
 
 - a table on stdout, worst score first
 - `.metrics/crap.edn`, replaced on every successful analysis
@@ -131,4 +133,16 @@ xcrun xccov view --report --json target/coverage/swift/Test.xcresult \
 python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 .venv/bin/pytest
+```
+
+The suite uses Babashka (`bb` on PATH) to read the EDN snapshot and zsh to
+exercise the UML launcher. On Windows, the UML test can use zsh in the
+default WSL distribution when zsh is unavailable on PATH.
+
+From PowerShell:
+
+```powershell
+uv venv .venv
+uv pip install --python .venv/Scripts/python.exe -e '.[dev]'
+.venv/Scripts/python.exe -m pytest
 ```

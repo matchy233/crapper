@@ -216,10 +216,12 @@ def test_clean_clojure_keeps_other_language_reports(tmp_path):
     assert not stale.exists()
 
 
-def test_python_executable_prefers_a_project_venv(tmp_path):
-    binary = tmp_path / ".venv" / "bin" / "python"
-    binary.parent.mkdir(parents=True)
-    binary.write_text("", encoding="utf-8")
+@pytest.mark.parametrize(
+    "layout",
+    (".venv/bin/python", "venv/bin/python", ".venv/Scripts/python.exe", "venv/Scripts/python.exe"),
+)
+def test_python_executable_prefers_a_project_venv(tmp_path, layout):
+    binary = _write(tmp_path, layout, "")
     assert _python_executable(tmp_path) == str(binary)
 
 
@@ -588,10 +590,10 @@ def test_an_argument_vector_is_not_a_shell(tmp_path, monkeypatch):
     assert seen[1][0] == ["true", f"a;touch {marker}"]
 
 
-def test_an_argument_vector_cannot_run_a_second_command(tmp_path):
-    marker = tmp_path / "pwned"
-    assert run_shell(["true", f"a;touch {marker}"], tmp_path) == 0
-    assert not marker.exists()
+def test_an_argument_vector_passes_shell_metacharacters_literally(tmp_path):
+    argument = "value with spaces & punctuation"
+    script = f"import sys; assert sys.argv[1:] == [{argument!r}]"
+    assert run_shell([sys.executable, "-c", script, argument], tmp_path) == 0
 
 
 def test_go_coverprofile_stays_one_argument(tmp_path, monkeypatch):
@@ -755,15 +757,8 @@ def test_python_and_rust_reports_are_created_again(tmp_path, monkeypatch, capsys
 
 
 def test_a_successful_custom_coverage_command_is_quiet(tmp_path, capsys):
-    assert run_coverage(tmp_path, [], "true") == 0
+    assert run_coverage(tmp_path, [], "exit 0") == 0
     assert "exited" not in capsys.readouterr().err
-
-
-def test_python_executable_finds_a_windows_venv(tmp_path):
-    binary = tmp_path / ".venv" / "Scripts" / "python.exe"
-    binary.parent.mkdir(parents=True)
-    binary.write_text("", encoding="utf-8")
-    assert _python_executable(tmp_path) == str(binary)
 
 
 def test_python_fallback_uses_the_running_interpreter_on_windows(tmp_path, monkeypatch):

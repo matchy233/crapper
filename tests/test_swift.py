@@ -2,6 +2,9 @@
 
 import json
 from pathlib import Path
+from subprocess import CompletedProcess
+
+import pytest
 
 from crapper.cli import run
 from crapper.coverage import SwiftFile, parse_swift_coverage
@@ -893,11 +896,14 @@ def test_llvm_cov_beside_swift_is_used_when_it_is_not_on_the_path(tmp_path, monk
     assert exports == [str(llvm)]
 
 
-def _program(path: Path, body: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(body, encoding="utf-8")
-    path.chmod(0o755)
-    return path
+def _stub_tool_output(monkeypatch, outputs):
+    def run_tool(command, **_kwargs):
+        result = outputs.get(tuple(command))
+        if result is None:
+            raise FileNotFoundError(command[0])
+        return CompletedProcess(command, *result)
+
+    monkeypatch.setattr("crapper.runners.subprocess.run", run_tool)
 
 
 def _which(found: dict[str, str]):
@@ -908,15 +914,8 @@ def test_xcrun_finds_llvm_cov_when_it_is_not_beside_swift(tmp_path, monkeypatch)
     llvm = tmp_path / "XcodeDefault.xctoolchain" / "usr" / "bin" / "llvm-cov"
     llvm.parent.mkdir(parents=True)
     llvm.write_text("", encoding="utf-8")
-    xcrun = _program(
-        tmp_path / "bin" / "xcrun",
-        "#!/bin/sh\n"
-        'if [ "$1" = "--find" ] && [ "$2" = "llvm-cov" ]; then\n'
-        f"  printf '%s\\n' '{llvm}'\n"
-        "  exit 0\n"
-        "fi\n"
-        "exit 1\n",
-    )
+    xcrun = str(tmp_path / "bin" / "xcrun")
+    _stub_tool_output(monkeypatch, {(xcrun, "--find", "llvm-cov"): (0, f"{llvm}\n")})
     swift = tmp_path / "usr" / "bin" / "swift"
     swift.parent.mkdir(parents=True)
     swift.write_text("", encoding="utf-8")
@@ -954,13 +953,12 @@ def test_llvm_cov_beside_swift_wins_over_xcrun(tmp_path, monkeypatch):
     sibling.write_text("", encoding="utf-8")
     other.parent.mkdir()
     other.write_text("", encoding="utf-8")
-    xcrun = _program(
-        tmp_path / "xcrun",
-        f"#!/bin/sh\nprintf '%s\\n' '{other}'\n",
-    )
+    other.write_text("", encoding="utf-8")
+    xcrun = str(tmp_path / "xcrun")
+    _stub_tool_output(monkeypatch, {(xcrun, "--find", "llvm-cov"): (0, f"{other}\n")})
     monkeypatch.setattr(
         "crapper.runners.shutil.which",
-        _which({"swift": str(swift), "xcrun": str(xcrun)}),
+        _which({"swift": str(swift), "xcrun": xcrun}),
     )
     assert llvm_cov_tool() == str(sibling.resolve())
 
@@ -969,35 +967,17 @@ def test_a_missing_or_failing_xcrun_leaves_llvm_cov_unset(tmp_path, monkeypatch)
     monkeypatch.setattr("crapper.runners.shutil.which", lambda name: None)
     assert llvm_cov_tool() is None
 
-    broken = _program(tmp_path / "xcrun", "#!/bin/sh\nexit 1\n")
-    monkeypatch.setattr(
-        "crapper.runners.shutil.which",
-        _which({"xcrun": str(broken)}),
-    )
-    assert llvm_cov_tool() is None
-
-    blank = _program(tmp_path / "blank-xcrun", "#!/bin/sh\nexit 0\n")
-    monkeypatch.setattr(
-        "crapper.runners.shutil.which",
-        _which({"xcrun": str(blank)}),
-    )
-    assert llvm_cov_tool() is None
-
-    missing_file = _program(
-        tmp_path / "missing-file-xcrun",
-        "#!/bin/sh\nprintf '%s\\n' '/no/such/llvm-cov'\n",
-    )
-    monkeypatch.setattr(
-        "crapper.runners.shutil.which",
-        _which({"xcrun": str(missing_file)}),
-    )
-    assert llvm_cov_tool() is None
-
-    monkeypatch.setattr(
-        "crapper.runners.shutil.which",
-        _which({"xcrun": str(tmp_path / "not-there")}),
-    )
-    assert llvm_cov_tool() is None
+    xcrun = str(tmp_path / "xcrun")
+    monkeypatch.setattr("crapper.runners.shutil.which", _which({"xcrun": xcrun}))
+    command = (xcrun, "--find", "llvm-cov")
+    for outputs in (
+        {command: (1, "")},
+        {command: (0, "")},
+        {command: (0, str(tmp_path / "missing-llvm-cov"))},
+        {},
+    ):
+        _stub_tool_output(monkeypatch, outputs)
+        assert llvm_cov_tool() is None
 
 
 def _xctest_binary(package: Path, directory: str, name: str) -> Path:
@@ -1007,16 +987,11 @@ def _xctest_binary(package: Path, directory: str, name: str) -> Path:
     return binary
 
 
-def _swift_stub(path: Path) -> Path:
-    return _program(
-        path,
-        "#!/bin/sh\n"
-        'if [ "$1" = "build" ] && [ "$2" = "--show-bin-path" ]; then\n'
-        '  printf "%s\\n" "$SHOW_BIN_PATH"\n'
-        '  exit "${SHOW_BIN_STATUS:-0}"\n'
-        "fi\n"
-        "exit 1\n",
-    )
+def _stub_swift_bin_path(monkeypatch, product_path, status=0):
+    swift = "stub-swift"
+    monkeypatch.setattr("crapper.runners.shutil.which", _which({"swift": swift}))
+    command = (swift, "build", "--show-bin-path")
+    _stub_tool_output(monkeypatch, {command: (status, f"{product_path}\n")})
 
 
 def test_the_current_toolchain_test_binary_is_inside_the_xctest_bundle(tmp_path):
@@ -1051,55 +1026,35 @@ def test_a_bare_tests_file_is_not_the_test_binary(tmp_path):
     assert swift_test_binary(tmp_path) == packaged
 
 
-def test_show_bin_path_is_preferred_to_another_build_product(tmp_path, monkeypatch):
-    swift = _swift_stub(tmp_path / "swift")
+@pytest.mark.parametrize("relative", [False, True], ids=["absolute", "relative"])
+def test_show_bin_path_is_preferred_to_another_build_product(tmp_path, monkeypatch, relative):
     chosen = _xctest_binary(tmp_path, "products", "ZedTests")
     decoy = tmp_path / ".build" / "debug" / "AAAPackageTests"
     decoy.parent.mkdir(parents=True)
     decoy.write_text("bin", encoding="utf-8")
-    monkeypatch.setattr("crapper.runners.shutil.which", _which({"swift": str(swift)}))
-    monkeypatch.setenv("SHOW_BIN_PATH", str(tmp_path / "products"))
-    monkeypatch.setenv("SHOW_BIN_STATUS", "0")
-    assert swift_test_binary(tmp_path) == chosen
-
-
-def test_a_relative_show_bin_path_is_inside_the_package(tmp_path, monkeypatch):
-    swift = _swift_stub(tmp_path / "swift")
-    chosen = _xctest_binary(tmp_path, "products", "ZedTests")
-    decoy = tmp_path / ".build" / "debug" / "AAAPackageTests"
-    decoy.parent.mkdir(parents=True)
-    decoy.write_text("bin", encoding="utf-8")
-    monkeypatch.setattr("crapper.runners.shutil.which", _which({"swift": str(swift)}))
-    monkeypatch.setenv("SHOW_BIN_PATH", "products")
-    monkeypatch.setenv("SHOW_BIN_STATUS", "0")
+    _stub_swift_bin_path(monkeypatch, "products" if relative else tmp_path / "products")
     assert swift_test_binary(tmp_path) == chosen
 
 
 def test_show_bin_path_falls_back_when_it_does_not_name_a_product(tmp_path, monkeypatch):
-    swift = _swift_stub(tmp_path / "swift")
     chosen = tmp_path / ".build" / "debug" / "DemoPackageTests"
     chosen.parent.mkdir(parents=True)
     chosen.write_text("bin", encoding="utf-8")
     _xctest_binary(tmp_path, "elsewhere", "AAATests")
-    monkeypatch.setattr("crapper.runners.shutil.which", _which({"swift": str(swift)}))
-
-    monkeypatch.setenv("SHOW_BIN_PATH", "")
-    monkeypatch.setenv("SHOW_BIN_STATUS", "0")
+    _stub_swift_bin_path(monkeypatch, "")
     assert swift_test_binary(tmp_path) == chosen
 
-    monkeypatch.setenv("SHOW_BIN_PATH", str(tmp_path / "elsewhere"))
-    monkeypatch.setenv("SHOW_BIN_STATUS", "1")
+    _stub_swift_bin_path(monkeypatch, tmp_path / "elsewhere", status=1)
     assert swift_test_binary(tmp_path) == chosen
 
     noted = tmp_path / "not-a-directory"
     noted.write_text("notes", encoding="utf-8")
-    monkeypatch.setenv("SHOW_BIN_PATH", str(noted))
-    monkeypatch.setenv("SHOW_BIN_STATUS", "0")
+    _stub_swift_bin_path(monkeypatch, noted)
     assert swift_test_binary(tmp_path) == chosen
 
     empty = tmp_path / "empty-products"
     empty.mkdir()
-    monkeypatch.setenv("SHOW_BIN_PATH", str(empty))
+    _stub_swift_bin_path(monkeypatch, empty)
     assert swift_test_binary(tmp_path) == chosen
 
     monkeypatch.setattr(

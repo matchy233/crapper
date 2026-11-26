@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -396,9 +397,18 @@ def test_changed_outside_a_repository_returns_gits_status(tmp_path, capsys):
 
 def test_uml_loader_rejects_a_missing_viewer(tmp_path):
     script = Path(__file__).resolve().parents[1] / "uml"
+    script_copy = tmp_path / "uml"
+    script_copy.write_text(
+        script.read_text(encoding="utf-8"), encoding="utf-8", newline="\n"
+    )
+    env = {**os.environ, "UML_VIEWER_ROOT": "missing"}
+    command = ["zsh", "./uml"]
+    if sys.platform == "win32" and not shutil.which("zsh"):
+        command = ["wsl.exe", "--exec", "env", "UML_VIEWER_ROOT=missing", *command]
     completed = subprocess.run(
-        [str(script)],
-        env={**os.environ, "UML_VIEWER_ROOT": str(tmp_path / "missing")},
+        command,
+        cwd=tmp_path,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
