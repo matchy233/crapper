@@ -397,18 +397,50 @@ def python_coverage_commands(
     return run, lcov
 
 
+_PYTHON_PIP_MISSING = 10
+_PYTHON_EXTERNALLY_MANAGED = 11
+_PYTHON_INSTALL_PROBE = f"""\
+import importlib.util
+import sys
+import sysconfig
+from pathlib import Path
+
+if sys.prefix == sys.base_prefix and not hasattr(sys, "real_prefix"):
+    marker = Path(sysconfig.get_path("stdlib")) / "EXTERNALLY-MANAGED"
+    if marker.is_file():
+        sys.exit({_PYTHON_EXTERNALLY_MANAGED})
+sys.exit({_PYTHON_PIP_MISSING} if importlib.util.find_spec("pip") is None else 0)
+"""
+
+
+def _python_installer(py: str, package: Path) -> list[str] | None:
+    status = run_shell([py, "-c", _PYTHON_INSTALL_PROBE], package)
+    if status == 0:
+        return [py, "-m", "pip", "install", "--disable-pip-version-check"]
+    if status == _PYTHON_PIP_MISSING:
+        uv = shutil.which("uv")
+        if uv:
+            return [uv, "pip", "install", "--python", shutil.which(py) or py]
+        _warn(f"{py} has no pip and uv was not found on PATH.")
+    elif status == _PYTHON_EXTERNALLY_MANAGED:
+        _warn(f"{py} is externally managed.")
+    else:
+        _warn(f"crapper could not inspect {py} (exit {status}).")
+    return None
+
+
 def _ensure_python_module(py: str, package: Path, module: str) -> bool:
     if run_shell([py, "-c", f"import {module}"], package) == 0:
         return True
-    _warn(
-        f"Installing {module} for Python coverage. "
-        "The project requirements are left unchanged."
-    )
-    code = run_shell(
-        [py, "-m", "pip", "install", "--disable-pip-version-check", module],
-        package,
-    )
-    return code == 0
+    installer = _python_installer(py, package)
+    if installer:
+        _warn(f"Installing {module} for Python coverage in {py}.")
+        code = run_shell([*installer, module], package)
+        if code == 0:
+            return True
+        _warn(f"Installing {module} in {py} exited {code}.")
+    _warn(f"Install {module} in the project virtual environment and rerun crapper.")
+    return False
 
 
 def rust_coverage_command(kind: str, report: Path) -> list[str]:
@@ -541,14 +573,14 @@ def _record_python_lcov(
 def _cover_python(root: Path, files: list[Path]) -> None:
     for package in python_roots(root, files):
         report = _coverage_report(root, package, "python")
+        data_file = report.parent / ".coverage"
+        report.unlink(missing_ok=True)
+        data_file.unlink(missing_ok=True)
         py = _python_executable(package)
         if not _ensure_python_module(py, package, "coverage"):
             _warn(f"coverage is missing in {package}. Python coverage will score 0%.")
             continue
         report.parent.mkdir(parents=True, exist_ok=True)
-        data_file = report.parent / ".coverage"
-        report.unlink(missing_ok=True)
-        data_file.unlink(missing_ok=True)
         run_cmd, lcov_cmd = python_coverage_commands(
             py, _python_kind(py, package), data_file, report, python_sources(package, files)
         )

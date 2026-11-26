@@ -409,27 +409,88 @@ def test_python_sources_ignore_a_file_outside_the_package(tmp_path):
     assert python_sources(tmp_path, [inside, Path("/tmp/crapper-outside.py")]) == "src"
 
 
-def test_missing_python_module_is_installed(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("probe_status", "uv_available", "install_status", "installer", "warning"),
+    [
+        (0, True, 0, "pip", ""),
+        (10, True, 0, "uv", ""),
+        (10, False, 0, None, "has no pip and uv was not found"),
+        (11, True, 0, None, "is externally managed"),
+        (10, True, 1, "uv", "exited 1"),
+        (127, True, 0, None, "could not inspect"),
+    ],
+)
+def test_missing_python_module_uses_the_target_interpreters_installer(
+    tmp_path, monkeypatch, capsys, probe_status, uv_available, install_status, installer, warning
+):
+    py = str(tmp_path / "environment with spaces" / "python")
+    uv = str(tmp_path / "some tools" / "uv")
     commands = []
 
-    def shell(command, _cwd):
+    def shell(command, cwd):
+        assert cwd == tmp_path
         commands.append(command)
-        if _as_text(command).startswith("python3 -c"):
+        if command == [py, "-c", "import coverage"]:
             return 1
-        return 0
+        if command[:2] == [py, "-c"]:
+            return probe_status
+        return install_status
 
     monkeypatch.setattr("crapper.runners.run_shell", shell)
-    assert _ensure_python_module("python3", tmp_path, "coverage") is True
-    assert any("pip install" in _as_text(command) for command in commands)
-    commands.clear()
+    monkeypatch.setattr(
+        "crapper.runners.shutil.which",
+        lambda name: uv if name == "uv" and uv_available else None,
+    )
+    assert _ensure_python_module(py, tmp_path, "coverage") is (not warning)
+    installs = [command for command in commands if "install" in command]
+    if installer == "pip":
+        assert installs == [[py, "-m", "pip", "install", "--disable-pip-version-check", "coverage"]]
+    elif installer == "uv":
+        assert installs == [[uv, "pip", "install", "--python", py, "coverage"]]
+    else:
+        assert installs == []
+    if warning:
+        err = capsys.readouterr().err
+        assert warning in err
+        assert py in err
+        assert "project virtual environment" in err
 
-    def already(_command, _cwd):
-        commands.append("probe")
-        return 0
 
-    monkeypatch.setattr("crapper.runners.run_shell", already)
+def test_externally_managed_marker_applies_outside_virtual_environments(
+    tmp_path, monkeypatch, capsys
+):
+    from crapper.runners import _python_installer
+
+    _write(tmp_path, "EXTERNALLY-MANAGED", "")
+    _write(
+        tmp_path,
+        "sitecustomize.py",
+        """import os
+import sys
+import sysconfig
+
+sysconfig.get_path = lambda name: os.getcwd()
+if os.environ.get("TEST_SYSTEM_PYTHON"):
+    sys.prefix = sys.base_prefix
+else:
+    sys.prefix = os.getcwd()
+""",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    monkeypatch.setenv("TEST_SYSTEM_PYTHON", "1")
+    assert _python_installer(sys.executable, tmp_path) is None
+    assert "is externally managed" in capsys.readouterr().err
+
+    monkeypatch.delenv("TEST_SYSTEM_PYTHON")
+    monkeypatch.setattr("crapper.runners.shutil.which", lambda name: name)
+    assert _python_installer(sys.executable, tmp_path) is not None
+
+
+def test_available_python_module_needs_no_installer(tmp_path, monkeypatch):
+    commands = []
+    monkeypatch.setattr("crapper.runners.run_shell", lambda command, cwd: commands.append(command) or 0)
     assert _ensure_python_module("python3", tmp_path, "coverage") is True
-    assert commands == ["probe"]
+    assert commands == [["python3", "-c", "import coverage"]]
 
 
 def test_python_lcov_warnings(tmp_path, monkeypatch, capsys):
@@ -499,7 +560,11 @@ def test_python_coverage_module_missing_is_reported(tmp_path, monkeypatch, capsy
     monkeypatch.setattr("crapper.runners.run_shell", lambda *_args: 0)
     _write(tmp_path, "pyproject.toml", "[tool.pytest.ini_options]\n")
     source = _write(tmp_path, "src/app.py", "def run():\n    return 1\n")
+    report = _write(tmp_path, "target/coverage/python/lcov.info", "stale coverage")
+    data = _write(tmp_path, "target/coverage/python/.coverage", "stale coverage")
     run_coverage(tmp_path, [source], None)
+    assert not report.exists()
+    assert not data.exists()
     assert "coverage is missing" in capsys.readouterr().err
 
 
