@@ -345,7 +345,7 @@ def _python_executable(package: Path) -> str:
         candidate = package / relative
         if candidate.is_file():
             return str(candidate)
-    return "python3"
+    return sys.executable if sys.platform == "win32" else "python3"
 
 
 def uses_pytest(package: Path) -> bool:

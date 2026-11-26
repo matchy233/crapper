@@ -1,4 +1,5 @@
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -698,3 +699,13 @@ def test_python_executable_finds_a_windows_venv(tmp_path):
     binary.parent.mkdir(parents=True)
     binary.write_text("", encoding="utf-8")
     assert _python_executable(tmp_path) == str(binary)
+
+
+def test_python_fallback_uses_the_running_interpreter_on_windows(tmp_path, monkeypatch):
+    with monkeypatch.context() as platform:
+        platform.setattr(sys, "platform", "win32")
+        windows = _python_executable(tmp_path)
+        platform.setattr(sys, "platform", "linux")
+        posix = _python_executable(tmp_path)
+    assert windows == sys.executable
+    assert posix == "python3"
