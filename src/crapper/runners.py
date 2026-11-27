@@ -47,11 +47,47 @@ def run_shell(command: str | list[str], cwd: Path) -> int:
         if isinstance(command, str):
             completed = subprocess.run(command, cwd=cwd, shell=True)
         else:
-            completed = subprocess.run(list(command), cwd=cwd)
+            argv = _windows_node_command(command, cwd) if sys.platform == "win32" else command
+            completed = subprocess.run(argv, cwd=cwd)
     except OSError as exc:
         _warn(f"Coverage command failed to start: {exc}")
         return 127
     return completed.returncode
+
+
+def _npm_cli(name: str, node: str) -> list[str]:
+    # npm's Windows launchers point to JS files next to the shim or Node.
+    shim = shutil.which(f"{name}.cmd")
+    for launcher in (shim, node):
+        if launcher is not None:
+            entry = Path(launcher).parent / "node_modules" / "npm" / "bin" / f"{name}-cli.js"
+            if entry.is_file():
+                return [node, str(entry)]
+    native_launcher = shutil.which(f"{name}.exe")
+    if native_launcher is not None:
+        return [native_launcher]
+    raise FileNotFoundError(f"Could not find {name}-cli.js in the Windows Node.js installation.")
+
+
+def _windows_node_command(command: list[str], cwd: Path) -> list[str]:
+    executable, *args = command
+    local_vitest = cwd / "node_modules" / ".bin" / "vitest"
+    if Path(executable) == local_vitest:
+        executable, args = "npx", ["vitest", *args]
+    if executable not in {"npm", "npx"}:
+        return command
+
+    node = shutil.which("node.exe")
+    if node is None:
+        raise FileNotFoundError("Could not find node.exe on PATH.")
+    if executable == "npx" and args[:1] == ["vitest"]:
+        entry = cwd / "node_modules" / "vitest" / "vitest.mjs"
+        if entry.is_file():
+            return [node, str(entry), *args[1:]]
+    if executable == "npx" and args[:2] == ["--yes", "c8"]:
+        # c8 also needs a native executable for the test command it starts.
+        args = [*args[:-2], *_npm_cli("npm", node), "test"]
+    return [*_npm_cli(executable, node), *args]
 
 
 def nearest_marker(start: Path, marker: str, stop: Path) -> Path | None:

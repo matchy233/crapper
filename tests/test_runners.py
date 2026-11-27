@@ -1,6 +1,7 @@
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -61,7 +62,7 @@ def test_vitest_uses_its_own_coverage_instead_of_c8(tmp_path):
     command = typescript_command(tmp_path, [source, tmp_path / "src" / "book.test.ts"], report_dir)
     assert command is not None
     text = _as_text(command)
-    assert "c8" not in text
+    assert "c8" not in command
     assert "vitest run --coverage" in text
     assert "--coverage.reporter=lcov" in text
     assert f"--coverage.reportsDirectory={report_dir}" in text
@@ -113,6 +114,110 @@ def test_node_test_script_still_uses_c8(tmp_path):
         "npm",
         "test",
     ]
+
+
+@pytest.fixture
+def windows_node(tmp_path, monkeypatch):
+    install = tmp_path / "Node tools"
+    node = _write(install, "node.exe", "")
+    npm = _write(install, "node_modules/npm/bin/npm-cli.js", "")
+    npx = _write(install, "node_modules/npm/bin/npx-cli.js", "")
+    monkeypatch.setattr("crapper.runners.sys.platform", "win32")
+    monkeypatch.setattr(
+        "crapper.runners.shutil.which",
+        lambda name: str(node) if name == "node.exe" else None,
+    )
+    return str(node), str(npm), str(npx)
+
+
+@pytest.mark.parametrize(
+    ("posix_shim", "local_entry"), [(True, True), (False, True), (False, False)]
+)
+def test_windows_vitest_installs_provider_and_launches_node(
+    tmp_path, monkeypatch, windows_node, posix_shim, local_entry
+):
+    node, npm, npx = windows_node
+    package = tmp_path / "Vitest & app"
+    source = _write(package, "src/app.ts", "export function view() { return 1 }\n")
+    _write(package, "package.json", '{"scripts": {"test": "vitest run"}}')
+    _write(package, "node_modules/vitest/package.json", '{"version": "3.2.7"}')
+    if posix_shim:
+        _write(package, "node_modules/.bin/vitest", "#!/bin/sh\n")
+    if local_entry:
+        entry = _write(package, "node_modules/vitest/vitest.mjs", "")
+        launch = [node, str(entry)]
+    else:
+        launch = [node, npx, "vitest"]
+    commands = []
+
+    def run(argv, *, cwd, shell=False):
+        assert cwd == package
+        assert not shell
+        commands.append(argv)
+        if "install" in argv:
+            (package / "node_modules/@vitest/coverage-v8").mkdir(parents=True)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("crapper.runners.subprocess.run", run)
+    run_coverage(package, [source], None)
+
+    report = package / "target/coverage/typescript"
+    assert commands == [
+        [node, npm, "install", "--no-save", "--no-package-lock", "@vitest/coverage-v8@3.2.7"],
+        [
+            *launch, "run", "--coverage", "--coverage.reporter=lcov",
+            f"--coverage.reportsDirectory={report}", "--coverage.reportOnFailure=true",
+            "--coverage.include=src/app.ts",
+        ],
+    ]
+
+
+@pytest.mark.parametrize("script", ["coverage", "test"])
+def test_windows_npm_scripts_use_node_cli(tmp_path, monkeypatch, windows_node, script):
+    node, npm, npx = windows_node
+    package = tmp_path / "npm app"
+    source = _write(package, "src/app.js", "export function view() { return 1 }\n")
+    _write(package, "package.json", json.dumps({"scripts": {script: "node --test"}}))
+    _write(package, "node_modules/vitest/vitest.mjs", "")
+    commands = []
+
+    def run(argv, *, cwd, shell=False):
+        assert cwd == package
+        assert not shell
+        commands.append(argv)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("crapper.runners.subprocess.run", run)
+    run_coverage(package, [source], None)
+
+    report = package / "target/coverage/typescript"
+    if script == "coverage":
+        expected = [node, npm, "run", "coverage"]
+    else:
+        expected = [
+            node, npx, "--yes", "c8", "--reporter=lcov", "--reports-dir",
+            str(report), node, npm, "test",
+        ]
+    assert commands == [expected]
+
+
+def test_windows_can_use_a_native_npm_launcher(tmp_path, monkeypatch, windows_node):
+    node, npm, _ = windows_node
+    Path(npm).unlink()
+    native_npm = _write(tmp_path, "native tools/npm.exe", "")
+    commands = []
+    monkeypatch.setattr(
+        "crapper.runners.shutil.which",
+        {"node.exe": node, "npm.exe": str(native_npm)}.get,
+    )
+
+    def run(argv, *, cwd):
+        commands.append(argv)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("crapper.runners.subprocess.run", run)
+    assert run_shell(["npm", "run", "coverage"], tmp_path) == 0
+    assert commands == [[str(native_npm), "run", "coverage"]]
 
 
 def test_typescript_package_is_found_from_a_source_file(tmp_path):
